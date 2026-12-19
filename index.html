@@ -1,0 +1,147 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="theme-color" content="#020906">
+<title>Teesside Green Radar — OpenStreetMap</title>
+<link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css">
+<style>
+:root{color-scheme:dark;--green:#55ff8b;--line:#1b6337;--panel:#06150d;--muted:#83b995}
+*{box-sizing:border-box}body{margin:0;background:#020805;color:var(--green);font:13px/1.45 "Courier New",monospace}
+header{display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap;padding:12px 16px;border-bottom:1px solid var(--line)}
+h1{font-size:16px;letter-spacing:.12em;margin:0}.sub{font-size:10px;color:var(--muted)}
+#status{font-size:11px;color:#ffd16a}
+main{display:grid;grid-template-columns:minmax(0,1.7fr) minmax(260px,.8fr);gap:10px;padding:10px}
+.panel{background:var(--panel);border:1px solid var(--line);min-width:0}
+.panelhead{padding:9px 11px;border-bottom:1px solid var(--line);font-size:10px;letter-spacing:.1em}
+#map{height:75vh;min-height:390px;background:#101a16}
+.side{display:flex;flex-direction:column;gap:10px}
+.pad{padding:12px}.call{font-size:22px;color:white;margin-bottom:8px}
+.grid{display:grid;grid-template-columns:1fr 1fr;gap:9px}.grid div{border-top:1px solid #174b2c;padding-top:6px}
+small{display:block;color:var(--muted);font-size:9px}strong{color:#dcffe5}
+button,select{background:#082313;border:1px solid #267b42;color:#caffd6;padding:7px 9px;font:inherit;font-size:10px}
+.toolbar{display:flex;gap:7px;align-items:center;flex-wrap:wrap}
+.list{max-height:35vh;overflow:auto}.flight{padding:8px 10px;border-bottom:1px solid #123820;cursor:pointer;display:flex;justify-content:space-between;gap:8px}
+.flight:hover{background:#0c2a18}.flight b{color:#e2ffe9}.flight span{text-align:right}
+.note{padding:9px 11px;color:#83b995;font-size:9px;border-top:1px solid var(--line)}
+.aircraft{font-size:22px;text-shadow:0 0 8px currentColor}
+.leaflet-popup-content-wrapper,.leaflet-popup-tip{background:#04130a;color:#d5ffe0;border:1px solid #247b43}
+.leaflet-control-attribution{font-size:9px}
+@media(max-width:850px){main{grid-template-columns:1fr;padding:7px}#map{height:58vh;min-height:350px}.list{max-height:240px}}
+</style>
+</head>
+<body>
+<header>
+ <div><h1>◉ TEESSIDE // GREEN AIR RADAR</h1><div class="sub">OPENSTREETMAP · YOUR LOCATION OR TEESSIDE · 120 NM</div></div>
+ <div class="toolbar"><span id="status">● STARTING</span><button id="locate">USE MY LOCATION</button><button id="refresh">REFRESH</button><button id="centre">CENTRE MAP</button></div>
+</header>
+<main>
+ <section class="panel">
+  <div class="panelhead">LIVE AIRCRAFT MAP / NORTH UP</div>
+  <div id="map"></div>
+  <div class="note">Map data © OpenStreetMap contributors. Location is requested from your browser only after you choose USE MY LOCATION; it is used locally as the map and aircraft-search centre.</div>
+ </section>
+ <aside class="side">
+  <section class="panel"><div class="panelhead">CLOSEST AIRCRAFT TO RADAR CENTRE</div><div class="pad" id="nearest"><div class="call">WAITING FOR DATA</div><div class="sub">Aircraft details will appear here.</div></div></section>
+  <section class="panel"><div class="panelhead">CONTACTS <span id="count">0</span></div>
+   <div class="pad toolbar"><select id="filter"><option value="all">ALL</option><option value="airborne">AIRBORNE</option><option value="ground">GROUND</option><option value="high">ABOVE 30,000 FT</option></select></div>
+   <div class="list" id="list"><div class="flight">Waiting for aircraft data…</div></div>
+   <div class="note">Select an aircraft to centre the map on it.</div>
+  </section>
+ </aside>
+</main>
+<script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"></script>
+<script>
+"use strict";
+const TEESSIDE={lat:54.5092,lon:-1.4294};let HOME={...TEESSIDE};let locationLabel="TEESSIDE AIRPORT";const RANGE_NM=120,REFRESH_MS=240000;
+const $=id=>document.getElementById(id);
+let map,markers=new Map(),aircraft=[],selected=null;
+function nm(a,b){const r=x=>x*Math.PI/180,d1=r(b.lat-a.lat),d2=r(b.lon-a.lon),v=Math.sin(d1/2)**2+Math.cos(r(a.lat))*Math.cos(r(b.lat))*Math.sin(d2/2)**2;return 6371*2*Math.atan2(Math.sqrt(v),Math.sqrt(1-v))*.539957}
+function safe(v){return String(v??"—").replace(/[&<>"']/g,c=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]))}
+function callsign(a){return String(a.flight||a.r||a.hex||"UNKNOWN").trim()}
+function altitude(a){return a.alt_baro==="ground"?"GROUND":Number.isFinite(+a.alt_baro)?Math.round(+a.alt_baro).toLocaleString()+" ft":"—"}
+function speed(a){return Number.isFinite(+a.gs)?Math.round(+a.gs)+" kt":"—"}
+function colour(a){if(a.alt_baro==="ground")return "#9ac6ff";let n=+a.alt_baro;return n>=30000?"#ff806f":n>=10000?"#ffcf62":"#55ff8b"}
+function init(){
+ if(!window.L){$("status").textContent="● MAP LIBRARY FAILED TO LOAD";return}
+ map=L.map("map").setView([HOME.lat,HOME.lon],8);
+ L.tileLayer("https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png",{maxZoom:19,attribution:'© <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a> contributors'}).addTo(map);
+ L.circle([HOME.lat,HOME.lon],{radius:RANGE_NM*1852,color:"#38d976",weight:2,fillOpacity:.035}).addTo(map);
+ window.homeMarker=L.circleMarker([HOME.lat,HOME.lon],{radius:6,color:"#fff",fillColor:"#24e66d",fillOpacity:1}).addTo(map).bindTooltip("SEARCH CENTRE · "+locationLabel);
+}
+function details(a){
+ return `<div class="call">${safe(callsign(a))}</div><div class="grid">
+ <div><small>RANGE</small><strong>${a.range.toFixed(1)} NM</strong></div>
+ <div><small>ALTITUDE</small><strong>${safe(altitude(a))}</strong></div>
+ <div><small>SPEED</small><strong>${safe(speed(a))}</strong></div>
+ <div><small>HEADING</small><strong>${Number.isFinite(+a.track)?Math.round(a.track)+"°":"—"}</strong></div>
+ <div><small>TYPE</small><strong>${safe(a.t||"Unknown")}</strong></div>
+ <div><small>REGISTRATION</small><strong>${safe(a.r||"—")}</strong></div>
+ <div><small>SQUAWK</small><strong>${safe(a.squawk||"—")}</strong></div>
+ <div><small>ICAO</small><strong>${safe(a.hex||"—")}</strong></div></div>`;
+}
+function render(){
+ const valid=aircraft.filter(a=>Number.isFinite(+a.lat)&&Number.isFinite(+a.lon)&&(+a.seen_pos||+a.seen||0)<90)
+ .map(a=>({...a,range:nm(HOME,{lat:+a.lat,lon:+a.lon})})).filter(a=>a.range<=RANGE_NM).sort((a,b)=>a.range-b.range);
+ $("count").textContent=valid.length;
+ const current=valid.find(a=>a.hex===selected)||valid[0];
+ if(current){selected=current.hex;$("nearest").innerHTML=details(current)}else{$("nearest").innerHTML='<div class="call">NO CONTACTS</div><div class="sub">No recent aircraft positions within 120 NM.</div>'}
+ const shown=valid.filter(a=>{const f=$("filter").value;return f==="all"||(f==="ground"&&a.alt_baro==="ground")||(f==="airborne"&&a.alt_baro!=="ground")||(f==="high"&&Number(a.alt_baro)>=30000)});
+ $("list").innerHTML=shown.slice(0,150).map(a=>`<div class="flight" data-hex="${safe(a.hex||callsign(a))}"><div><b>${safe(callsign(a))}</b><small>${safe(a.t||"Unknown type")} · ${safe(a.r||"No registration")}</small></div><span>${a.range.toFixed(1)} NM<small>${safe(altitude(a))} · ${safe(speed(a))}</small></span></div>`).join("")||'<div class="flight">No contacts match this filter.</div>';
+ const present=new Set();
+ valid.forEach(a=>{
+  const key=a.hex||callsign(a);present.add(key);
+  const marker=markers.get(key),icon=L.divIcon({className:"",html:`<span class="aircraft" style="color:${colour(a)}">▲</span>`,iconSize:[24,24],iconAnchor:[12,12]});
+  if(marker){marker.setLatLng([+a.lat,+a.lon]);marker.setIcon(icon)}
+  else{const m=L.marker([+a.lat,+a.lon],{icon}).addTo(map);markers.set(key,m);m.on("click",()=>{selected=a.hex;map.setView([+a.lat,+a.lon],10);$("nearest").innerHTML=details(a)})}
+  markers.get(key).bindPopup(`<b>${safe(callsign(a))}</b><br>${safe(altitude(a))} · ${safe(speed(a))}<br>${a.range.toFixed(1)} NM`);
+ });
+ for(const [key,m] of markers){if(!present.has(key)){map.removeLayer(m);markers.delete(key)}}
+ document.querySelectorAll(".flight[data-hex]").forEach(el=>el.onclick=()=>{const a=valid.find(x=>(x.hex||callsign(x))===el.dataset.hex);if(a){selected=a.hex;map.setView([+a.lat,+a.lon],10);const m=markers.get(a.hex||callsign(a));if(m)m.openPopup();$("nearest").innerHTML=details(a)}});
+}
+async function refresh(){
+ $("status").textContent="● FETCHING LIVE AIRCRAFT";
+ try{
+  // Public globe endpoint; no API key is sent or requested by this page.
+  const url=`/api/aircraft?lat=${encodeURIComponent(HOME.lat)}&lon=${encodeURIComponent(HOME.lon)}&dist=${RANGE_NM}`;
+  const response=await fetch(url,{cache:"no-store"});
+  if(!response.ok){
+    let detail="Radar feed request failed (HTTP "+response.status+")";
+    try{const err=await response.json();if(err.error)detail=err.error}catch(_){}
+    throw new Error(detail);
+  }
+  const data=await response.json();
+  if(!Array.isArray(data.aircraft))throw new Error("The aircraft service returned an unexpected response.");
+  aircraft=data.aircraft.map(a=>({...a,seen_pos:a.seen_pos??a.seen??0}));
+  $("status").textContent="● DATA RECEIVED · "+new Date().toLocaleTimeString();
+  render();
+ }catch(e){
+  $("status").textContent="● FEED UNAVAILABLE";
+  const msg=(e instanceof TypeError)
+    ?"Browser blocked the cross-origin feed (likely CORS), or the feed could not be reached. A local proxy/server is required; a standalone HTML file cannot bypass this."
+    :e.message;
+  $("nearest").innerHTML=`<div class="call">AIRCRAFT DATA UNAVAILABLE</div><div class="sub">${safe(msg)}<br><br>OpenStreetMap should still display. Feed provided by the free ADSB.lol open-data API.</div>`;
+ }
+}
+$("refresh").onclick=refresh;
+$("centre").onclick=()=>map&&map.setView([HOME.lat,HOME.lon],8);
+$("locate").onclick=()=>{
+ if(!navigator.geolocation){$("status").textContent="● LOCATION NOT SUPPORTED";return}
+ $("status").textContent="● REQUESTING LOCATION PERMISSION";
+ navigator.geolocation.getCurrentPosition(pos=>{
+  HOME={lat:pos.coords.latitude,lon:pos.coords.longitude};
+  locationLabel="YOUR DEVICE LOCATION";
+  map.setView([HOME.lat,HOME.lon],9);
+  window.homeMarker.setLatLng([HOME.lat,HOME.lon]).bindTooltip("SEARCH CENTRE · "+locationLabel);
+  $("status").textContent="● LOCATION SET · REFRESHING";
+  refresh();
+ },err=>{
+  const messages={1:"Location permission denied",2:"Location unavailable",3:"Location request timed out"};
+  $("status").textContent="● "+(messages[err.code]||"LOCATION ERROR");
+ },{enableHighAccuracy:true,timeout:15000,maximumAge:60000});
+};
+$("filter").onchange=render;
+init();refresh();setInterval(refresh,REFRESH_MS);
+</script>
+</body></html>
